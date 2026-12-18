@@ -1217,6 +1217,15 @@ export interface LtmInteractionLink {
   isCharToChar: boolean;
 }
 
+export type LtmOntologyTier = 'snippet' | 'page';
+export type LtmOntologyStatus = 'draft' | 'published';
+
+export interface LtmOntologySource {
+  sessionId?: string;
+  turnRange?: string;
+  confidence?: number;
+}
+
 export interface LtmMemoryNode {
   id: string;
   scope: 'solo' | 'group';
@@ -1235,6 +1244,14 @@ export interface LtmMemoryNode {
   interactions: LtmInteractionLink[];
   sourceExcerpt: string;
   pinned?: boolean;
+  /** 경량 온톨로지 계층: Gold('page') / Bronze('snippet') (선택, 미지정 시 하위 호환 기본값) */
+  tier?: LtmOntologyTier;
+  /** 경량 온톨로지 상태: 'published' / 'draft' (선택) */
+  status?: LtmOntologyStatus;
+  /** 경량 온톨로지 도메인 (예: 'rag-memory', 세계관/캐릭터 도메인 ID) */
+  domain?: string;
+  /** 출처 및 신뢰도 메타데이터 (선택) */
+  source?: LtmOntologySource;
   createdAt: string;
 }
 

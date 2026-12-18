@@ -6,8 +6,16 @@ import type {
   LorebookEntry,
   LorebookSettings,
   LtmMemoryNode,
+  LtmOntologySource,
+  LtmOntologyStatus,
+  LtmOntologyTier,
 } from './types/studio';
-import { inferLtmCategory, LTM_CATEGORY_META } from './ltmEngine';
+import {
+  getOntologyAuthorityScore,
+  inferLtmCategory,
+  LTM_CATEGORY_META,
+  resolveLtmOntologyMeta,
+} from './ltmEngine';
 import { estimateTextTokens } from './localBackends';
 import { getEffectiveContextSizeForRuntime } from './onDeviceLifecycle';
 import {
@@ -44,6 +52,14 @@ export interface UnifiedRagChunk {
   ltmPinned?: boolean;
   ltmImportance?: 1 | 2 | 3 | 4 | 5;
   ltmTurnRange?: [number, number];
+  /** 경량 온톨로지 계층: Gold('page') / Bronze('snippet') (선택) */
+  tier?: LtmOntologyTier;
+  /** 경량 온톨로지 상태: 'published' / 'draft' (선택) */
+  status?: LtmOntologyStatus;
+  /** 경량 온톨로지 도메인 (선택) */
+  domain?: string;
+  /** 출처 및 신뢰도 메타데이터 (선택) */
+  source?: LtmOntologySource;
   loreCategory?: LorebookCategory;
   title: string;
   content: string;
@@ -1090,6 +1106,14 @@ export class UnifiedRagIndex {
       .join(' / ');
     const content = rels ? `[${catLabel}] ${m.summary} | 관계: ${rels}` : `[${catLabel}] ${m.summary}`;
 
+    const ontoMeta = resolveLtmOntologyMeta(m);
+    const turnRangeText = Array.isArray(m.turnRange) ? `${m.turnRange[0]}-${m.turnRange[1]}` : undefined;
+    const sourceMeta: LtmOntologySource = {
+      sessionId: m.source?.sessionId ?? m.sessionId,
+      ...(m.source?.turnRange || turnRangeText ? { turnRange: m.source?.turnRange ?? turnRangeText } : {}),
+      ...(typeof m.source?.confidence === 'number' ? { confidence: m.source.confidence } : {}),
+    };
+
     return this.makeChunk({
       id: `ltm:${m.id}`,
       entityKey,
@@ -1103,6 +1127,10 @@ export class UnifiedRagIndex {
       ltmPinned: Boolean(m.pinned),
       ltmImportance: m.importance,
       ltmTurnRange: m.turnRange,
+      tier: ontoMeta.tier,
+      status: ontoMeta.status,
+      domain: ontoMeta.domain,
+      source: sourceMeta,
       title: m.title,
       content,
       keywords: [...(m.keywords || []), catLabel, ...participantNames].filter(Boolean),
@@ -1534,7 +1562,7 @@ export class UnifiedRagIndex {
         }
       }
 
-      // 5. LTM importance, session affinity & seam bridging (preserves ltmEngine.ts semantics)
+      // 5. LTM importance, session affinity, seam bridging & Gold/Bronze ontology authority
       if (chunk.sourceType === 'ltm') {
         score += (chunk.ltmImportance ?? 3) * 6;
         if (opts.sessionId && chunk.ltmSessionId === opts.sessionId) score += 18;
@@ -1545,6 +1573,9 @@ export class UnifiedRagIndex {
             else score -= 16;
           }
         }
+      }
+      if (chunk.tier || chunk.status) {
+        score += getOntologyAuthorityScore(chunk.tier, chunk.status).bonus;
       }
 
       const finalScore = Math.round(score * chunk.priorityWeight);
@@ -1560,6 +1591,9 @@ export class UnifiedRagIndex {
 
     tier2Scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
+      const aAuth = getOntologyAuthorityScore(a.chunk.tier, a.chunk.status).rank;
+      const bAuth = getOntologyAuthorityScore(b.chunk.tier, b.chunk.status).rank;
+      if (bAuth !== aAuth) return bAuth - aAuth;
       return a.chunk.insertionOrder - b.chunk.insertionOrder;
     });
 

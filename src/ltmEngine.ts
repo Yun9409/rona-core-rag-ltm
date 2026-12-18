@@ -7,10 +7,14 @@ import type {
   LtmEntityRef,
   LtmInteractionLink,
   LtmMemoryNode,
+  LtmOntologySource,
+  LtmOntologyStatus,
+  LtmOntologyTier,
   LtmRelationType,
   LtmSettings,
   RisuPreset,
 } from './types/studio';
+export type { LtmOntologySource, LtmOntologyStatus, LtmOntologyTier };
 import { sendLocalLlmChat } from './localBackends';
 import { isMlKitFeatureUsable, summarizeWithMlKit } from './mlKitGenAiService';
 import { runWithAuxiliaryRouting } from './onDeviceLifecycle';
@@ -85,6 +89,65 @@ export function isProtectedLtmNode(node: Pick<LtmMemoryNode, 'id' | 'sessionId' 
       node.sessionId === 'imported' ||
       node.id.startsWith('ltm-manual-')
   );
+}
+
+export function normalizeLtmOntologyTier(raw: unknown): LtmOntologyTier | undefined {
+  if (raw === 'page' || raw === 'snippet') return raw;
+  return undefined;
+}
+
+export function normalizeLtmOntologyStatus(raw: unknown): LtmOntologyStatus | undefined {
+  if (raw === 'published' || raw === 'draft') return raw;
+  return undefined;
+}
+
+export function normalizeLtmOntologySource(raw: unknown): LtmOntologySource | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: LtmOntologySource = {};
+  if (typeof obj.sessionId === 'string' && obj.sessionId.trim()) out.sessionId = obj.sessionId.trim();
+  if (typeof obj.turnRange === 'string' && obj.turnRange.trim()) out.turnRange = obj.turnRange.trim();
+  const conf = Number(obj.confidence);
+  if (typeof obj.confidence === 'number' && Number.isFinite(conf)) {
+    out.confidence = Math.max(0, Math.min(1, conf));
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function resolveLtmOntologyMeta(
+  node: Pick<LtmMemoryNode, 'id' | 'sessionId' | 'pinned' | 'tier' | 'status' | 'domain' | 'source'>
+): {
+  tier: LtmOntologyTier;
+  status: LtmOntologyStatus;
+  domain: string;
+  source?: LtmOntologySource;
+} {
+  const protectedNode = isProtectedLtmNode(node);
+  const tier: LtmOntologyTier =
+    normalizeLtmOntologyTier(node.tier) ?? (protectedNode ? 'page' : 'snippet');
+  const status: LtmOntologyStatus =
+    normalizeLtmOntologyStatus(node.status) ?? (protectedNode ? 'published' : 'draft');
+  const domain =
+    typeof node.domain === 'string' && node.domain.trim() ? node.domain.trim() : 'rag-memory';
+  return {
+    tier,
+    status,
+    domain,
+    ...(node.source ? { source: node.source } : {}),
+  };
+}
+
+/**
+ * Gold(published page) > 중간(published snippet / draft page) > Bronze(draft snippet) 순으로
+ * 동일 점수대 정렬 가중치와 타이브레이커 등급을 반환한다.
+ */
+export function getOntologyAuthorityScore(
+  tier?: LtmOntologyTier,
+  status?: LtmOntologyStatus
+): { rank: number; bonus: number } {
+  if (tier === 'page' && status === 'published') return { rank: 3, bonus: 6 };
+  if (tier === 'page' || status === 'published') return { rank: 2, bonus: 2 };
+  return { rank: 1, bonus: 0 };
 }
 
 export const DEFAULT_LTM_SETTINGS: LtmSettings = {
@@ -253,6 +316,11 @@ export function normalizeImportedLtmNode(raw: unknown): LtmMemoryNode | null {
     emotion
   );
 
+  const tier = normalizeLtmOntologyTier(obj.tier);
+  const status = normalizeLtmOntologyStatus(obj.status);
+  const domain = typeof obj.domain === 'string' && obj.domain.trim() ? obj.domain.trim().slice(0, 64) : undefined;
+  const source = normalizeLtmOntologySource(obj.source);
+
   return {
     id,
     scope: obj.scope === 'group' ? 'group' : 'solo',
@@ -280,6 +348,10 @@ export function normalizeImportedLtmNode(raw: unknown): LtmMemoryNode | null {
         : summary,
     createdAt: typeof obj.createdAt === 'string' && obj.createdAt.trim() ? obj.createdAt.trim() : '가져옴',
     pinned: Boolean(obj.pinned),
+    ...(tier ? { tier } : {}),
+    ...(status ? { status } : {}),
+    ...(domain ? { domain } : {}),
+    ...(source ? { source } : {}),
   };
 }
 
@@ -796,6 +868,15 @@ export function mergeOrInsertLtmNode(
       prev.sourceExcerpt.includes(incoming.sourceExcerpt)
         ? prev.sourceExcerpt
         : `${prev.sourceExcerpt}\n${incoming.sourceExcerpt}`.slice(0, 2400),
+    tier: prev.tier === 'page' || incoming.tier === 'page' ? 'page' : (incoming.tier ?? prev.tier),
+    status:
+      prev.status === 'published' || incoming.status === 'published'
+        ? 'published'
+        : (incoming.status ?? prev.status),
+    ...(incoming.domain || prev.domain ? { domain: incoming.domain || prev.domain } : {}),
+    ...(incoming.source || prev.source
+      ? { source: { ...(prev.source || {}), ...(incoming.source || {}) } }
+      : {}),
     createdAt: incoming.createdAt || prev.createdAt,
   };
 
@@ -902,10 +983,17 @@ export function retrieveRelevantLtmNodes(params: {
       score -= 16;
     }
 
-    return { memory: m, score, isOutOfWindow };
+    const ontoMeta = resolveLtmOntologyMeta(m);
+    const auth = getOntologyAuthorityScore(ontoMeta.tier, ontoMeta.status);
+    score += auth.bonus;
+
+    return { memory: m, score, authorityRank: auth.rank, isOutOfWindow };
   });
 
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.authorityRank - a.authorityRank;
+  });
 
   const picked: LtmMemoryNode[] = [];
   const pickedIds = new Set<string>();
