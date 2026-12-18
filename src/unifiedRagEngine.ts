@@ -106,6 +106,9 @@ export interface UnifiedRagTraceEntry {
   durationMs: number;
   hitTitles: string[];
   hopLinks: string[];
+  omittedAlwaysOnCount?: number;
+  omittedAlwaysOnTitles?: string[];
+  warnings?: string[];
 }
 
 export interface UnifiedRagResult {
@@ -117,7 +120,15 @@ export interface UnifiedRagResult {
   tokenBudget: number;
   runtimeProfile: UnifiedRagRuntimeProfile;
   promptBlock: string;
+  omittedAlwaysOnCount: number;
+  omittedAlwaysOnTitles: string[];
+  warnings: string[];
   trace: UnifiedRagTraceEntry;
+}
+
+export interface UnifiedRagSyncOptions {
+  settings?: EngineSettings;
+  loreChunkMaxChars?: number;
 }
 
 export interface UnifiedRagSearchOptions {
@@ -508,6 +519,29 @@ function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
+export function resolveLoreChunkMaxChars(
+  settings?: EngineSettings,
+  explicitMaxChars?: number
+): number {
+  if (
+    typeof explicitMaxChars === 'number' &&
+    Number.isFinite(explicitMaxChars) &&
+    explicitMaxChars >= 240
+  ) {
+    return clamp(Math.round(explicitMaxChars), 240, 2000);
+  }
+  if (!settings) return 720;
+  const ctx = getEffectiveContextSizeForRuntime(settings);
+  if (settings.activeLlmRuntime === 'aicore') return 420;
+  if (settings.activeLlmRuntime === 'litert_native') {
+    return ctx <= 4096 ? 420 : 680;
+  }
+  if (settings.activeLlmRuntime === 'llama_native') {
+    return ctx <= 4096 ? 520 : 720;
+  }
+  return clamp(Math.round(ctx / 20), 640, 1000);
+}
+
 export function computeAdaptiveRagBudget(
   settings?: EngineSettings,
   loreSettings?: LorebookSettings,
@@ -547,7 +581,7 @@ export function computeAdaptiveRagBudget(
           ? ctx <= 4096
             ? clamp(Math.floor(ctx * 0.22), 450, 960)
             : clamp(Math.floor(ctx * 0.25), 700, 2800)
-          : clamp(Math.floor(ctx * 0.28), 1200, 4800);
+          : clamp(Math.floor(ctx * 0.28), 1200, 16384);
 
   if (loreSettings?.tokenBudget && loreSettings.tokenBudget > 0) {
     const capFloor =
@@ -560,13 +594,20 @@ export function computeAdaptiveRagBudget(
             : 420;
     const budgetPad =
       runtimeProfile === 'aicore' || (runtimeProfile === 'litert' && ctx <= 4096) ? 300 : 600;
-    computed = Math.min(computed, Math.max(capFloor, loreSettings.tokenBudget + budgetPad));
+    const baseCap = Math.max(capFloor, loreSettings.tokenBudget + budgetPad);
+    // API 대용량 컨텍스트(16K~64K+)에서는 카드 기본값(1500~2048) 때문에 예산이 과도하게 눌리지 않도록 확장하되,
+    // 명시적으로 작은 제한(< 1500)은 그대로 존중합니다.
+    const effectiveCap =
+      runtimeProfile === 'api' && ctx > 8192 && loreSettings.tokenBudget >= 1500
+        ? Math.max(baseCap, Math.min(12288, Math.floor(ctx * 0.22)))
+        : baseCap;
+    computed = Math.min(computed, effectiveCap);
   }
 
   return { runtimeProfile, tokenBudget: computed };
 }
 
-function computeCharSignature(c: CharacterCard): string {
+function computeCharSignature(c: CharacterCard, loreChunkMaxChars: number): string {
   const loreSig = (c.lorebook || [])
     .map(
       (l) =>
@@ -574,6 +615,7 @@ function computeCharSignature(c: CharacterCard): string {
     )
     .join(';');
   return [
+    `chunk:${loreChunkMaxChars}`,
     c.name,
     c.nickname || '',
     c.subtitle || '',
@@ -588,7 +630,7 @@ function computeCharSignature(c: CharacterCard): string {
   ].join('|');
 }
 
-function computeWorldSignature(w: GroupWorldview): string {
+function computeWorldSignature(w: GroupWorldview, loreChunkMaxChars: number): string {
   const loreSig = (w.lorebook || [])
     .map(
       (l) =>
@@ -596,6 +638,7 @@ function computeWorldSignature(w: GroupWorldview): string {
     )
     .join(';');
   return [
+    `chunk:${loreChunkMaxChars}`,
     w.name,
     w.updatedAt || '',
     fnv1aHash(w.description || ''),
@@ -677,23 +720,28 @@ export class UnifiedRagIndex {
   public sync(
     characters: CharacterCard[],
     worldviews: GroupWorldview[],
-    ltmMemories: LtmMemoryNode[] = []
+    ltmMemories: LtmMemoryNode[] = [],
+    options?: UnifiedRagSyncOptions
   ): boolean {
+    const loreChunkMaxChars = resolveLoreChunkMaxChars(
+      options?.settings,
+      options?.loreChunkMaxChars
+    );
     const incoming = new Map<string, { sig: string; build: () => UnifiedRagChunk[] }>();
 
     for (const c of characters) {
       const entityKey = `char:${c.id}`;
       incoming.set(entityKey, {
-        sig: computeCharSignature(c),
-        build: () => this.buildCharacterChunks(entityKey, c),
+        sig: computeCharSignature(c, loreChunkMaxChars),
+        build: () => this.buildCharacterChunks(entityKey, c, loreChunkMaxChars),
       });
     }
 
     for (const w of worldviews) {
       const entityKey = `world:${w.id}`;
       incoming.set(entityKey, {
-        sig: computeWorldSignature(w),
-        build: () => this.buildWorldviewChunks(entityKey, w),
+        sig: computeWorldSignature(w, loreChunkMaxChars),
+        build: () => this.buildWorldviewChunks(entityKey, w, loreChunkMaxChars),
       });
     }
 
@@ -825,7 +873,11 @@ export class UnifiedRagIndex {
     };
   }
 
-  private buildCharacterChunks(entityKey: string, card: CharacterCard): UnifiedRagChunk[] {
+  private buildCharacterChunks(
+    entityKey: string,
+    card: CharacterCard,
+    loreChunkMaxChars = 720
+  ): UnifiedRagChunk[] {
     const chunks: UnifiedRagChunk[] = [];
     const baseKeywords = Array.from(
       new Set([card.name, card.nickname || '', ...(card.tags || [])].map((s) => s.trim()).filter(Boolean))
@@ -971,7 +1023,10 @@ export class UnifiedRagIndex {
     for (const entry of card.lorebook || []) {
       if (!entry.enabled || !entry.content?.trim()) continue;
       const category = inferLoreCategory(entry);
-      const parts = chunkText(entry.content, 340);
+      const isAlwaysInclude = Boolean(entry.alwaysActive || entry.constant);
+      const parts = isAlwaysInclude
+        ? [entry.content.trim()]
+        : chunkText(entry.content, loreChunkMaxChars);
       for (const [idx, part] of parts.entries()) {
         chunks.push(
           this.makeChunk({
@@ -992,7 +1047,7 @@ export class UnifiedRagIndex {
             caseSensitive: entry.caseSensitive,
             useRegex: entry.useRegex,
             activationPercent: entry.activationPercent,
-            alwaysInclude: Boolean(entry.alwaysActive || entry.constant),
+            alwaysInclude: isAlwaysInclude,
             insertionOrder: entry.insertionOrder ?? 100,
             priorityWeight: 1.15,
           })
@@ -1003,7 +1058,11 @@ export class UnifiedRagIndex {
     return chunks;
   }
 
-  private buildWorldviewChunks(entityKey: string, world: GroupWorldview): UnifiedRagChunk[] {
+  private buildWorldviewChunks(
+    entityKey: string,
+    world: GroupWorldview,
+    loreChunkMaxChars = 720
+  ): UnifiedRagChunk[] {
     const chunks: UnifiedRagChunk[] = [];
     const worldKeys = [world.name].filter(Boolean);
 
@@ -1058,7 +1117,10 @@ export class UnifiedRagIndex {
     for (const entry of world.lorebook || []) {
       if (!entry.enabled || !entry.content?.trim()) continue;
       const category = inferLoreCategory(entry);
-      const parts = chunkText(entry.content, 340);
+      const isAlwaysInclude = Boolean(entry.alwaysActive || entry.constant);
+      const parts = isAlwaysInclude
+        ? [entry.content.trim()]
+        : chunkText(entry.content, loreChunkMaxChars);
       for (const [idx, part] of parts.entries()) {
         chunks.push(
           this.makeChunk({
@@ -1081,7 +1143,7 @@ export class UnifiedRagIndex {
             caseSensitive: entry.caseSensitive,
             useRegex: entry.useRegex,
             activationPercent: entry.activationPercent,
-            alwaysInclude: Boolean(entry.alwaysActive || entry.constant),
+            alwaysInclude: isAlwaysInclude,
             insertionOrder: entry.insertionOrder ?? 110,
             priorityWeight: 1.15,
           })
@@ -1301,6 +1363,9 @@ export class UnifiedRagIndex {
         durationMs: 0,
         hitTitles: [],
         hopLinks: [],
+        omittedAlwaysOnCount: 0,
+        omittedAlwaysOnTitles: [],
+        warnings: [],
       };
       if (!opts.silentPreview) recordUnifiedTrace(trace);
       return {
@@ -1312,6 +1377,9 @@ export class UnifiedRagIndex {
         tokenBudget,
         runtimeProfile,
         promptBlock: '',
+        omittedAlwaysOnCount: 0,
+        omittedAlwaysOnTitles: [],
+        warnings: [],
         trace,
       };
     }
@@ -1393,10 +1461,15 @@ export class UnifiedRagIndex {
     };
 
     // =========================================================================
-    // TIER 1: Always-Maintained Core Skeleton (~35% budget)
+    // TIER 1: Always-On Lorebook First (dedicated guaranteed budget) + Core/Pinned LTM
     // =========================================================================
-    const tier1Budget = Math.max(220, Math.floor(tokenBudget * 0.35));
-    const tier1Candidates: UnifiedRagChunk[] = [];
+    const alwaysOnLoreBudget = Math.min(tokenBudget, Math.max(220, Math.floor(tokenBudget * 0.55)));
+    const tier1OtherBudget = Math.min(
+      tokenBudget,
+      Math.max(alwaysOnLoreBudget, Math.floor(tokenBudget * 0.6))
+    );
+    const alwaysOnLoreCandidates: UnifiedRagChunk[] = [];
+    const otherTier1Candidates: UnifiedRagChunk[] = [];
 
     for (const chunk of scopedChunks) {
       if (!this.passesActivationGate(chunk, activeTurnCount)) continue;
@@ -1407,36 +1480,58 @@ export class UnifiedRagIndex {
       ) {
         continue;
       }
-      if (chunk.alwaysInclude || chunk.isCoreIdentity || chunk.ltmPinned) {
-        tier1Candidates.push(chunk);
+      const isAlwaysOnLore =
+        chunk.alwaysInclude &&
+        (chunk.sourceType === 'char_lore' || chunk.sourceType === 'world_lore');
+      if (isAlwaysOnLore) {
+        alwaysOnLoreCandidates.push(chunk);
+      } else if (chunk.alwaysInclude || chunk.isCoreIdentity || chunk.ltmPinned) {
+        otherTier1Candidates.push(chunk);
       }
     }
 
-    tier1Candidates.sort((a, b) => {
-      const aPin = a.ltmPinned ? 0 : a.isCoreIdentity ? 1 : 2;
-      const bPin = b.ltmPinned ? 0 : b.isCoreIdentity ? 1 : 2;
+    alwaysOnLoreCandidates.sort((a, b) => {
+      if (a.insertionOrder !== b.insertionOrder) return a.insertionOrder - b.insertionOrder;
+      return b.priorityWeight - a.priorityWeight;
+    });
+
+    for (const chunk of alwaysOnLoreCandidates) {
+      tryAddHit(
+        {
+          chunk,
+          tier: 1,
+          score: 140,
+          matchedTerms: ['항상포함'],
+        },
+        alwaysOnLoreBudget
+      );
+    }
+
+    otherTier1Candidates.sort((a, b) => {
+      const aPin = a.isCoreIdentity ? 0 : a.ltmPinned ? 1 : 2;
+      const bPin = b.isCoreIdentity ? 0 : b.ltmPinned ? 1 : 2;
       if (aPin !== bPin) return aPin - bPin;
       if (a.insertionOrder !== b.insertionOrder) return a.insertionOrder - b.insertionOrder;
       return b.priorityWeight - a.priorityWeight;
     });
 
-    for (const chunk of tier1Candidates) {
-      if (usedTokens >= tier1Budget) break;
+    for (const chunk of otherTier1Candidates) {
+      if (usedTokens >= tier1OtherBudget) break;
       tryAddHit(
         {
           chunk,
           tier: 1,
-          score: chunk.ltmPinned ? 130 : chunk.isCoreIdentity ? 115 : 105,
+          score: chunk.isCoreIdentity ? 120 : chunk.ltmPinned ? 115 : 105,
           matchedTerms: [chunk.isCoreIdentity ? '핵심정체성' : chunk.ltmPinned ? '고정기억' : '항상포함'],
         },
-        tier1Budget
+        tier1OtherBudget
       );
     }
 
     // =========================================================================
     // TIER 2: Direct Relevant Chunk Search (BM25 + Exact Keyword/Alias)
     // =========================================================================
-    const tier2Limit = Math.floor(tokenBudget * 0.8);
+    const tier2Limit = Math.min(tokenBudget, Math.max(Math.floor(tokenBudget * 0.8), usedTokens));
     const scanCorpus = [cleanQuery, ...recentSlice, ...(opts.keywords || [])]
       .filter(Boolean)
       .join('\n');
@@ -1717,6 +1812,18 @@ export class UnifiedRagIndex {
       ) / 10
     );
 
+    const omittedAlwaysOnTitles = alwaysOnLoreCandidates
+      .filter((chunk) => !selectedIds.has(chunk.id) && !seenHashes.has(chunk.contentHash))
+      .map((chunk) => chunk.title);
+    const warnings: string[] = [];
+    if (omittedAlwaysOnTitles.length > 0) {
+      const warnMsg = `항상 포함 로어북 ${omittedAlwaysOnTitles.length}개 항목이 토큰 예산(${alwaysOnLoreBudget}/${tokenBudget}) 초과로 제외됨: ${omittedAlwaysOnTitles.join(', ')}`;
+      warnings.push(warnMsg);
+      if (!opts.silentPreview && typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(`[UnifiedRagEngine] ${warnMsg}`);
+      }
+    }
+
     const trace: UnifiedRagTraceEntry = {
       id: `ur-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: new Date().toLocaleTimeString(),
@@ -1734,6 +1841,9 @@ export class UnifiedRagIndex {
       durationMs,
       hitTitles: hits.map((h) => h.chunk.title),
       hopLinks,
+      omittedAlwaysOnCount: omittedAlwaysOnTitles.length,
+      omittedAlwaysOnTitles,
+      warnings,
     };
 
     const result: UnifiedRagResult = {
@@ -1745,6 +1855,9 @@ export class UnifiedRagIndex {
       tokenBudget,
       runtimeProfile,
       promptBlock,
+      omittedAlwaysOnCount: omittedAlwaysOnTitles.length,
+      omittedAlwaysOnTitles,
+      warnings,
       trace,
     };
 
@@ -1771,7 +1884,8 @@ export function getUnifiedRagEngine(): UnifiedRagIndex {
 export function syncUnifiedRagIndex(
   characters: CharacterCard[],
   worldviews: GroupWorldview[],
-  ltmMemories: LtmMemoryNode[] = []
+  ltmMemories: LtmMemoryNode[] = [],
+  options?: UnifiedRagSyncOptions
 ): boolean {
-  return singletonUnifiedRagEngine.sync(characters, worldviews, ltmMemories);
+  return singletonUnifiedRagEngine.sync(characters, worldviews, ltmMemories, options);
 }

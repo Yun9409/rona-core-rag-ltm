@@ -43,7 +43,13 @@ export function defaultCosineSimilarity(a: number[], b: number[]): number {
 let currentAdapters: RagLtmAdapters = {
   tokens: {
     estimateTextTokens: (text: string) => Math.ceil((text || '').length / 3.2),
-    getEffectiveContextSizeForRuntime: () => 8192,
+    getEffectiveContextSizeForRuntime: (s?: { activeLlmRuntime?: string; contextSize?: number; liteRtContextSize?: number }) => {
+      if (s?.activeLlmRuntime === 'aicore') return 3584;
+      if (s?.activeLlmRuntime === 'litert_native') {
+        return Math.max(1024, Math.round(s.liteRtContextSize || 4096));
+      }
+      return Math.max(1024, Math.round(s?.contextSize || 8192));
+    },
   },
   embedding: {
     isMlKitFeatureUsable: () => false,
