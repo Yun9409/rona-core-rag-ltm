@@ -190,6 +190,7 @@ export interface SdModelConfig {
   highNoiseDiffusionModelPath?: string;
   uncondDiffusionModelPath?: string;
   vaePath?: string;
+  audioVaePath?: string;
   taePath?: string;
 
   // Text & Vision Encoders
@@ -198,6 +199,7 @@ export interface SdModelConfig {
   t5xxlPath?: string;
   llmPath?: string;
   llmVisionPath?: string;
+  embeddingsConnectorsPath?: string;
   clipVisionPath?: string;
   tokenizerPath?: string;
 
@@ -943,6 +945,8 @@ export interface ImagePrefixPreset {
   prefix: string;
 }
 
+export type LlamaMoeMode = 'auto' | 'all_cpu' | 'partial_cpu' | 'off';
+
 export interface EngineSettings {
   theme: AppThemeMode;
   /** App-wide UI language (default: 'ko') */
@@ -974,6 +978,23 @@ export interface EngineSettings {
   llmExtraHeadersJson: string;
   customLlmApiPresets: CustomApiEndpointPreset[];
   rememberTokens: boolean;
+
+  // PC 서버(Server 모드) 연결 · 선택 모델
+  /** true 이면 채팅 LLM을 PC 서버로 보냅니다. 이때 activeLlmRuntime 은 항상 'api' 입니다. */
+  pcServerLlmActive?: boolean;
+  /** true 이면 이미지 생성을 PC 서버로 보냅니다. 이때 imageBackend 는 항상 'custom_api' 입니다. */
+  pcServerImageActive?: boolean;
+  pcServerBaseUrl?: string;
+  pcServerAccessToken?: string;
+  pcServerLlmModelId?: string;
+  pcServerLlmModelLabel?: string;
+  pcServerSdModelId?: string;
+  pcServerSdModelLabel?: string;
+  pcServerSdVaeId?: string;
+  pcServerSdClipLId?: string;
+  pcServerSdClipGId?: string;
+  pcServerSdT5xxlId?: string;
+  pcServerSdLlmEncoderId?: string;
 
   // Image Generation Studio (SD Studio, ComfyUI, Forge Neo, OpenRouter, NovelAI, Custom API)
   imageBackend: ImageBackendMode;
@@ -1053,6 +1074,8 @@ export interface EngineSettings {
   /** -1 = auto/all layers, 0 = CPU only, N = offload N layers */
   nGpuLayers: number;
   llamaAccelerator: 'auto' | 'vulkan' | 'opencl' | 'hexagon' | 'cpu';
+  llamaMoeMode?: 'auto' | 'all_cpu' | 'partial_cpu' | 'off';
+  llamaNCpuMoe?: number;
   kvCacheTypeK: KvCacheQuantType;
   kvCacheTypeV: KvCacheQuantType;
   flashAttn: 'auto' | 'on' | 'off';
@@ -1244,13 +1267,13 @@ export interface LtmMemoryNode {
   interactions: LtmInteractionLink[];
   sourceExcerpt: string;
   pinned?: boolean;
-  /** 경량 온톨로지 계층: Gold('page') / Bronze('snippet') (선택, 미지정 시 하위 호환 기본값) */
+  /** 경량 온톨로지 계층: page / snippet (미지정 시 기본값 사용) */
   tier?: LtmOntologyTier;
-  /** 경량 온톨로지 상태: 'published' / 'draft' (선택) */
+  /** 경량 온톨로지 상태: published / draft */
   status?: LtmOntologyStatus;
-  /** 경량 온톨로지 도메인 (예: 'rag-memory', 세계관/캐릭터 도메인 ID) */
+  /** 경량 온톨로지 도메인 식별자 */
   domain?: string;
-  /** 출처 및 신뢰도 메타데이터 (선택) */
+  /** 출처 및 신뢰도 메타데이터 */
   source?: LtmOntologySource;
   createdAt: string;
 }
