@@ -20,8 +20,8 @@ import { estimateTextTokens } from './localBackends';
 import { getEffectiveContextSizeForRuntime } from './onDeviceLifecycle';
 import {
   cosineSimilarity,
-  embedWithMlKit,
-  isMlKitFeatureUsable,
+  embedTextsWithAdapter,
+  isSemanticEmbeddingUsable,
 } from './mlKitGenAiService';
 
 export type UnifiedRagSourceType =
@@ -29,7 +29,29 @@ export type UnifiedRagSourceType =
   | 'char_lore'
   | 'world_overview'
   | 'world_lore'
-  | 'ltm';
+  | 'ltm'
+  | 'knowledge_doc';
+
+export type KnowledgeDocumentScope = 'global' | 'worldview' | 'character';
+
+export interface KnowledgeDocumentChunkInput {
+  index?: number;
+  title?: string;
+  content: string;
+  pageStart?: number;
+  pageEnd?: number;
+  charCount?: number;
+  keywords?: string[];
+}
+
+export interface KnowledgeDocumentInput {
+  docId: string;
+  docTitle: string;
+  scope: KnowledgeDocumentScope;
+  targetId?: string;
+  chunks: KnowledgeDocumentChunkInput[];
+  updatedAt?: number | string;
+}
 
 export type UnifiedRagTier = 1 | 2 | 3;
 export type UnifiedRagMode = 'solo' | 'group' | 'workshop';
@@ -39,11 +61,17 @@ export interface UnifiedRagChunk {
   id: string;
   entityKey: string;
   sourceType: UnifiedRagSourceType;
-  scope: 'character' | 'worldview' | 'ltm';
+  scope: 'character' | 'worldview' | 'ltm' | 'knowledge_doc';
   characterId?: string;
   characterName?: string;
   worldviewId?: string;
   worldviewName?: string;
+  knowledgeDocId?: string;
+  knowledgeDocTitle?: string;
+  knowledgeDocScope?: KnowledgeDocumentScope;
+  knowledgeDocTargetId?: string;
+  knowledgeDocPageStart?: number;
+  knowledgeDocPageEnd?: number;
   ltmNodeId?: string;
   ltmScope?: 'solo' | 'group';
   ltmSessionId?: string;
@@ -87,6 +115,8 @@ export interface UnifiedRagHit {
   score: number;
   matchedTerms: string[];
   hopFromTitle?: string;
+  rrfScore?: number;
+  denseScore?: number;
 }
 
 export interface UnifiedRagTraceEntry {
@@ -118,6 +148,7 @@ export type UnifiedRagEmptyReason =
   | 'no_query_match';
 
 export type UnifiedRagRetrievalMode =
+  | 'hybrid_rrf'
   | 'hybrid_embedding'
   | 'subword_lexical'
   | 'autonomous_tool';
@@ -126,6 +157,7 @@ export interface UnifiedRagResult {
   hits: UnifiedRagHit[];
   loreHits: UnifiedRagHit[];
   ltmHits: UnifiedRagHit[];
+  knowledgeDocHits?: UnifiedRagHit[];
   tierCounts: { tier1: number; tier2: number; tier3: number };
   totalTokensUsed: number;
   tokenBudget: number;
@@ -170,6 +202,9 @@ export interface UnifiedRagSearchOptions {
   silentPreview?: boolean;
   includeLtm?: boolean;
   includeLore?: boolean;
+  includeKnowledgeDocs?: boolean;
+  onlyKnowledgeDocs?: boolean;
+  signal?: AbortSignal;
 }
 
 const STOPWORDS = new Set([
@@ -232,75 +267,152 @@ const chunkEmbeddingCache = new Map<string, number[]>();
 const queryEmbeddingCache = new Map<string, number[]>();
 const embeddingInFlight = new Set<string>();
 let semanticCacheVersion = 0;
+let activeEmbeddingProviderTag = '';
+
+export function clearUnifiedRagEmbeddingCache(): void {
+  chunkEmbeddingCache.clear();
+  queryEmbeddingCache.clear();
+  embeddingInFlight.clear();
+  activeEmbeddingProviderTag = '';
+  semanticCacheVersion += 1;
+}
+
+function syncEmbeddingProviderTag(provider?: string): void {
+  const next = (provider || '').trim();
+  if (!next) return;
+  if (activeEmbeddingProviderTag && activeEmbeddingProviderTag !== next) {
+    chunkEmbeddingCache.clear();
+    queryEmbeddingCache.clear();
+  }
+  activeEmbeddingProviderTag = next;
+}
+
+function storeQueryEmbedding(qHash: string, vector: number[]): void {
+  if (!Array.isArray(vector) || vector.length === 0) return;
+  if (queryEmbeddingCache.size >= 120) {
+    const first = queryEmbeddingCache.keys().next().value;
+    if (first) queryEmbeddingCache.delete(first);
+  }
+  queryEmbeddingCache.set(qHash, vector);
+  semanticCacheVersion += 1;
+}
+
+function storeChunkEmbedding(contentHash: string, vector: number[]): void {
+  if (!Array.isArray(vector) || vector.length === 0) return;
+  if (chunkEmbeddingCache.size >= 2000) {
+    const first = chunkEmbeddingCache.keys().next().value;
+    if (first) chunkEmbeddingCache.delete(first);
+  }
+  chunkEmbeddingCache.set(contentHash, vector);
+  semanticCacheVersion += 1;
+}
+
+async function warmSemanticEmbeddingsBatch(
+  queryText: string,
+  chunks: UnifiedRagChunk[],
+  settings?: EngineSettings,
+  signal?: AbortSignal,
+  maxChunksToEmbed = 64
+): Promise<{ queryReady: boolean; embeddedChunks: number; provider?: string }> {
+  if (!isSemanticEmbeddingUsable(settings)) {
+    return { queryReady: false, embeddedChunks: 0 };
+  }
+
+  let provider: string | undefined;
+  let embeddedChunks = 0;
+
+  // 1) 미캐싱 청크 배치 임베딩 (role: 'document')
+  const pendingChunks: UnifiedRagChunk[] = [];
+  const seenHashes = new Set<string>();
+  for (const chunk of chunks) {
+    if (pendingChunks.length >= maxChunksToEmbed) break;
+    if (chunkEmbeddingCache.has(chunk.contentHash) || seenHashes.has(chunk.contentHash)) continue;
+    const inflightKey = `c:${chunk.contentHash}`;
+    if (embeddingInFlight.has(inflightKey)) continue;
+    const docText = `${chunk.title}\n${chunk.content}`.normalize('NFC').trim().slice(0, 800);
+    if (!docText) continue;
+    seenHashes.add(chunk.contentHash);
+    pendingChunks.push(chunk);
+  }
+
+  if (pendingChunks.length > 0 && !signal?.aborted) {
+    const batchSize = 32;
+    for (let offset = 0; offset < pendingChunks.length; offset += batchSize) {
+      if (signal?.aborted) break;
+      const slice = pendingChunks.slice(offset, offset + batchSize);
+      const keys = slice.map((c) => `c:${c.contentHash}`);
+      for (const k of keys) embeddingInFlight.add(k);
+      try {
+        const texts = slice.map((c) => `${c.title}\n${c.content}`.normalize('NFC').trim().slice(0, 800));
+        const res = await embedTextsWithAdapter(texts, {
+          role: 'document',
+          settings,
+          signal,
+        });
+        if (res?.provider) {
+          provider = res.provider;
+          syncEmbeddingProviderTag(res.provider);
+        }
+        const vectors = Array.isArray(res?.vectors) ? res.vectors : [];
+        for (let i = 0; i < Math.min(slice.length, vectors.length); i++) {
+          const vec = vectors[i];
+          if (Array.isArray(vec) && vec.length > 0) {
+            storeChunkEmbedding(slice[i].contentHash, vec);
+            embeddedChunks += 1;
+          }
+        }
+      } catch {
+        /* 임베딩 서버 일시 오류 시 어휘 검색으로 안전 폴백 */
+      } finally {
+        for (const k of keys) embeddingInFlight.delete(k);
+      }
+    }
+  }
+
+  // 2) 사용자 쿼리 임베딩 (role: 'query')
+  const cleanQ = (queryText || '').normalize('NFC').trim().slice(0, 500);
+  let queryReady = false;
+  if (cleanQ.length >= 2 && !signal?.aborted) {
+    const qHash = fnv1aHash(cleanQ);
+    if (queryEmbeddingCache.has(qHash)) {
+      queryReady = true;
+    } else if (!embeddingInFlight.has(`q:${qHash}`)) {
+      embeddingInFlight.add(`q:${qHash}`);
+      try {
+        const res = await embedTextsWithAdapter([cleanQ], {
+          role: 'query',
+          settings,
+          signal,
+        });
+        if (res?.provider) {
+          provider = res.provider;
+          syncEmbeddingProviderTag(res.provider);
+        }
+        const vec = res?.vectors?.[0];
+        if (Array.isArray(vec) && vec.length > 0) {
+          storeQueryEmbedding(qHash, vec);
+          queryReady = true;
+        }
+      } catch {
+        /* 임베딩 오류 시 어휘 검색으로 폴백 */
+      } finally {
+        embeddingInFlight.delete(`q:${qHash}`);
+      }
+    }
+  }
+
+  return { queryReady, embeddedChunks, provider };
+}
 
 function scheduleUnifiedRagEmbeddingWarm(
   queryText: string,
   chunks: UnifiedRagChunk[],
   settings?: EngineSettings
 ): void {
-  if (
-    !settings ||
-    settings.mlKitGenAi?.enableSemanticRagRerank === false ||
-    !isMlKitFeatureUsable('embedding', settings)
-  ) {
+  if (!isSemanticEmbeddingUsable(settings)) {
     return;
   }
-  const cleanQ = queryText.trim().slice(0, 500);
-  if (cleanQ.length >= 2) {
-    const qHash = fnv1aHash(cleanQ);
-    if (!queryEmbeddingCache.has(qHash) && !embeddingInFlight.has(`q:${qHash}`)) {
-      embeddingInFlight.add(`q:${qHash}`);
-      void embedWithMlKit({
-        text: cleanQ,
-        taskType: 'retrieval_query',
-        settings,
-        isBackground: true,
-      })
-        .then((res) => {
-          if (res.vector.length > 0) {
-            if (queryEmbeddingCache.size >= 40) {
-              const first = queryEmbeddingCache.keys().next().value;
-              if (first) queryEmbeddingCache.delete(first);
-            }
-            queryEmbeddingCache.set(qHash, res.vector);
-            semanticCacheVersion += 1;
-          }
-        })
-        .catch(() => {})
-        .finally(() => embeddingInFlight.delete(`q:${qHash}`));
-    }
-  }
-
-  let scheduled = 0;
-  for (const chunk of chunks) {
-    if (scheduled >= 10) break;
-    if (chunkEmbeddingCache.has(chunk.contentHash)) continue;
-    const inflightKey = `c:${chunk.contentHash}`;
-    if (embeddingInFlight.has(inflightKey)) continue;
-    const docText = `${chunk.title}\n${chunk.content}`.trim().slice(0, 700);
-    if (!docText) continue;
-    embeddingInFlight.add(inflightKey);
-    scheduled += 1;
-    void embedWithMlKit({
-      text: docText,
-      taskType: 'retrieval_document',
-      documentTitle: chunk.title,
-      settings,
-      isBackground: true,
-    })
-      .then((res) => {
-        if (res.vector.length > 0) {
-          if (chunkEmbeddingCache.size >= 400) {
-            const first = chunkEmbeddingCache.keys().next().value;
-            if (first) chunkEmbeddingCache.delete(first);
-          }
-          chunkEmbeddingCache.set(chunk.contentHash, res.vector);
-          semanticCacheVersion += 1;
-        }
-      })
-      .catch(() => {})
-      .finally(() => embeddingInFlight.delete(inflightKey));
-  }
+  void warmSemanticEmbeddingsBatch(queryText, chunks, settings, undefined, 24).catch(() => {});
 }
 
 function escapeRegExp(s: string): string {
@@ -314,6 +426,7 @@ export function tokenizeUnified(text: string): {
   termFreqs: Map<string, number>;
 } {
   const raw = (text || '')
+    .normalize('NFC')
     .toLowerCase()
     .replace(/\{\{[^}]+\}\}/g, ' ')
     .replace(/[^\p{L}\p{N}\s_-]/gu, ' ')
@@ -429,9 +542,11 @@ function formatUnifiedRagPromptBlock(hits: UnifiedRagHit[]): string {
           ? `세계관:${h.chunk.worldviewName || '공유'}`
           : h.chunk.sourceType === 'char_lore'
             ? `로어:${h.chunk.characterName || '캐릭터'}`
-            : h.chunk.sourceType === 'ltm'
-              ? '장기기억'
-              : `인물:${h.chunk.characterName || '캐릭터'}`;
+            : h.chunk.sourceType === 'knowledge_doc'
+              ? `문서:${h.chunk.knowledgeDocTitle || '지식문서'}`
+              : h.chunk.sourceType === 'ltm'
+                ? '장기기억'
+                : `인물:${h.chunk.characterName || '캐릭터'}`;
       return `- [${tierLabel} | ${srcLabel} | ${h.chunk.title}] ${h.chunk.content}`;
     })
     .join('\n');
@@ -789,17 +904,20 @@ export class UnifiedRagIndex {
     loreChunks: number;
     worldChunks: number;
     ltmChunks: number;
+    knowledgeDocChunks: number;
     version: number;
   } {
     let charChunks = 0;
     let loreChunks = 0;
     let worldChunks = 0;
     let ltmChunks = 0;
+    let knowledgeDocChunks = 0;
     for (const c of this.chunksById.values()) {
       if (c.sourceType === 'char_profile') charChunks++;
       else if (c.sourceType === 'char_lore') loreChunks++;
       else if (c.sourceType === 'world_overview' || c.sourceType === 'world_lore') worldChunks++;
       else if (c.sourceType === 'ltm') ltmChunks++;
+      else if (c.sourceType === 'knowledge_doc') knowledgeDocChunks++;
     }
     return {
       totalChunks: this.chunksById.size,
@@ -807,8 +925,117 @@ export class UnifiedRagIndex {
       loreChunks,
       worldChunks,
       ltmChunks,
+      knowledgeDocChunks,
       version: this.version,
     };
+  }
+
+  public upsertKnowledgeDocuments(docs: KnowledgeDocumentInput[]): boolean {
+    let changed = false;
+    for (const doc of docs || []) {
+      const docId = (doc?.docId || '').trim();
+      if (!docId) continue;
+      const entityKey = `kdoc:${docId}`;
+      const cleanTitle = (doc.docTitle || '지식 문서').normalize('NFC').trim();
+      const targetId = doc.targetId ? doc.targetId.trim() : undefined;
+      const chunksList = Array.isArray(doc.chunks) ? doc.chunks : [];
+      const sigParts = [
+        docId,
+        cleanTitle,
+        doc.scope,
+        targetId || '',
+        String(doc.updatedAt ?? ''),
+        ...chunksList.map((c, idx) =>
+          `${c.index ?? idx}:${(c.title || '').normalize('NFC')}:${c.pageStart ?? 0}-${c.pageEnd ?? 0}:${fnv1aHash((c.content || '').normalize('NFC'))}`
+        ),
+      ];
+      const sig = sigParts.join('|');
+      if (this.entitySignatures.get(entityKey) === sig) continue;
+
+      this.removeEntity(entityKey);
+      const builtChunks: UnifiedRagChunk[] = [];
+      for (let i = 0; i < chunksList.length; i++) {
+        const rawChunk = chunksList[i];
+        const content = (rawChunk?.content || '').normalize('NFC').trim();
+        if (!content) continue;
+        const idx = typeof rawChunk.index === 'number' ? rawChunk.index : i;
+        const secTitle = (rawChunk.title || '').normalize('NFC').trim();
+        const pageSuffix =
+          typeof rawChunk.pageStart === 'number' && rawChunk.pageStart > 0
+            ? rawChunk.pageEnd && rawChunk.pageEnd !== rawChunk.pageStart
+              ? ` p.${rawChunk.pageStart}-${rawChunk.pageEnd}`
+              : ` p.${rawChunk.pageStart}`
+            : '';
+        const chunkTitle =
+          secTitle && secTitle !== cleanTitle
+            ? `${cleanTitle} · ${secTitle}${pageSuffix}`
+            : chunksList.length > 1
+              ? `${cleanTitle} #${idx + 1}${pageSuffix}`
+              : `${cleanTitle}${pageSuffix}`;
+
+        builtChunks.push(
+          this.makeChunk({
+            id: `kdoc:${docId}:${idx}`,
+            entityKey,
+            sourceType: 'knowledge_doc',
+            scope: 'knowledge_doc',
+            characterId: doc.scope === 'character' ? targetId : undefined,
+            worldviewId: doc.scope === 'worldview' ? targetId : undefined,
+            knowledgeDocId: docId,
+            knowledgeDocTitle: cleanTitle,
+            knowledgeDocScope: doc.scope,
+            knowledgeDocTargetId: targetId,
+            knowledgeDocPageStart: rawChunk.pageStart,
+            knowledgeDocPageEnd: rawChunk.pageEnd,
+            title: chunkTitle,
+            content,
+            keywords: Array.from(
+              new Set([cleanTitle, secTitle, ...(rawChunk.keywords || [])].map((s) => s.normalize('NFC').trim()).filter(Boolean))
+            ),
+            aliases: [],
+            alwaysInclude: false,
+            insertionOrder: 150 + idx,
+            priorityWeight: 1.15,
+          })
+        );
+      }
+
+      if (builtChunks.length > 0) {
+        this.addEntityChunks(entityKey, sig, builtChunks);
+      }
+      changed = true;
+    }
+
+    if (changed) {
+      this.version += 1;
+      this.queryMemo.clear();
+    }
+    return changed;
+  }
+
+  public removeKnowledgeDocument(docId: string): boolean {
+    const entityKey = `kdoc:${(docId || '').trim()}`;
+    if (!this.entitySignatures.has(entityKey) && !this.entityChunkIds.has(entityKey)) {
+      return false;
+    }
+    this.removeEntity(entityKey);
+    this.version += 1;
+    this.queryMemo.clear();
+    return true;
+  }
+
+  public clearKnowledgeDocuments(): void {
+    let removed = false;
+    for (const key of Array.from(this.entitySignatures.keys())) {
+      if (key.startsWith('kdoc:')) {
+        this.removeEntity(key);
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.version += 1;
+      this.queryMemo.clear();
+    }
   }
 
   public sync(
@@ -850,6 +1077,7 @@ export class UnifiedRagIndex {
     let changed = false;
 
     for (const existingKey of Array.from(this.entitySignatures.keys())) {
+      if (existingKey.startsWith('kdoc:')) continue;
       if (!incoming.has(existingKey)) {
         this.removeEntity(existingKey);
         changed = true;
@@ -1301,6 +1529,36 @@ export class UnifiedRagIndex {
     chunk: UnifiedRagChunk,
     opts: UnifiedRagSearchOptions
   ): boolean {
+    if (opts.onlyKnowledgeDocs && chunk.sourceType !== 'knowledge_doc') {
+      return false;
+    }
+    if (chunk.scope === 'knowledge_doc') {
+      if (opts.includeKnowledgeDocs === false) return false;
+      if (opts.includeLore === false && opts.includeKnowledgeDocs !== true && !opts.onlyKnowledgeDocs) {
+        return false;
+      }
+      if (chunk.knowledgeDocScope === 'global') return true;
+      if (chunk.knowledgeDocScope === 'worldview') {
+        return Boolean(opts.worldviewId && chunk.knowledgeDocTargetId === opts.worldviewId);
+      }
+      if (chunk.knowledgeDocScope === 'character') {
+        if (opts.mode === 'solo') {
+          return Boolean(opts.activeCharacterId && chunk.knowledgeDocTargetId === opts.activeCharacterId);
+        }
+        if (opts.mode === 'group') {
+          const members = new Set(opts.participantCharacterIds || []);
+          if (opts.activeCharacterId) members.add(opts.activeCharacterId);
+          return Boolean(chunk.knowledgeDocTargetId && members.has(chunk.knowledgeDocTargetId));
+        }
+        const allowedChars = new Set<string>(opts.participantCharacterIds || []);
+        if (opts.activeCharacterId) allowedChars.add(opts.activeCharacterId);
+        for (const lid of opts.linkedCharacterIds || []) allowedChars.add(lid);
+        if (allowedChars.size === 0) return true;
+        return Boolean(chunk.knowledgeDocTargetId && allowedChars.has(chunk.knowledgeDocTargetId));
+      }
+      return false;
+    }
+
     if (chunk.scope === 'ltm' && (opts.includeLtm === false || opts.ltmEnabled === false)) {
       return false;
     }
@@ -1428,6 +1686,52 @@ export class UnifiedRagIndex {
     return { primaryScore, matched };
   }
 
+  public async warmEmbeddings(opts: UnifiedRagSearchOptions): Promise<{
+    queryReady: boolean;
+    embeddedChunks: number;
+    provider?: string;
+  }> {
+    if (opts.enabled === false || !isSemanticEmbeddingUsable(opts.settings)) {
+      return { queryReady: false, embeddedChunks: 0 };
+    }
+    const scanDepth = Math.max(1, opts.loreSettings?.scanDepth ?? 6);
+    const recentSlice = (opts.recentTurns || []).slice(-scanDepth);
+    const cleanQuery = (opts.query || '').normalize('NFC').trim();
+    const scanCorpus = [cleanQuery, ...recentSlice, ...(opts.keywords || [])]
+      .filter(Boolean)
+      .join('\n');
+    const scopedChunks: UnifiedRagChunk[] = [];
+    for (const chunk of this.chunksById.values()) {
+      if (!this.isChunkInScope(chunk, opts)) continue;
+      if (
+        opts.excludeSelfProfileCharId &&
+        chunk.sourceType === 'char_profile' &&
+        chunk.characterId === opts.excludeSelfProfileCharId
+      ) {
+        continue;
+      }
+      scopedChunks.push(chunk);
+    }
+    return warmSemanticEmbeddingsBatch(
+      cleanQuery || scanCorpus,
+      scopedChunks,
+      opts.settings,
+      opts.signal,
+      64
+    );
+  }
+
+  public async searchAsync(opts: UnifiedRagSearchOptions): Promise<UnifiedRagResult> {
+    if (opts.enabled !== false && isSemanticEmbeddingUsable(opts.settings)) {
+      try {
+        await this.warmEmbeddings(opts);
+      } catch {
+        /* 임베딩 워밍 실패 시 어휘 검색으로 안전 폴백 */
+      }
+    }
+    return this.search(opts);
+  }
+
   public search(opts: UnifiedRagSearchOptions): UnifiedRagResult {
     const start =
       typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1484,11 +1788,7 @@ export class UnifiedRagIndex {
 
     const scanDepth = Math.max(1, opts.loreSettings?.scanDepth ?? 6);
     const recentSlice = (opts.recentTurns || []).slice(-scanDepth);
-    const semanticRerankEnabled = Boolean(
-      opts.settings &&
-        opts.settings.mlKitGenAi?.enableSemanticRagRerank !== false &&
-        isMlKitFeatureUsable('embedding', opts.settings)
-    );
+    const semanticRerankEnabled = isSemanticEmbeddingUsable(opts.settings);
     const memoKey = [
       this.version,
       semanticRerankEnabled ? semanticCacheVersion : 0,
@@ -1500,9 +1800,11 @@ export class UnifiedRagIndex {
       opts.excludeSelfProfileCharId || '',
       opts.ltmEnabled === false ? 0 : 1,
       opts.includeLore === false ? 0 : 1,
+      opts.includeKnowledgeDocs === false ? 0 : 1,
+      opts.onlyKnowledgeDocs ? 1 : 0,
       opts.maxLtmHits ?? 6,
       tokenBudget,
-      cleanQuery.slice(0, 160),
+      cleanQuery.normalize('NFC').slice(0, 160),
       fnv1aHash(recentSlice.join('\n')),
       (opts.keywords || []).join(','),
     ].join('|');
@@ -1671,23 +1973,33 @@ export class UnifiedRagIndex {
       }
     }
 
-    const queryEmbedKey = fnv1aHash((cleanQuery || scanCorpus).trim().slice(0, 500));
+    const normalizedQueryForEmbed = (cleanQuery || scanCorpus).normalize('NFC').trim().slice(0, 500);
+    const queryEmbedKey = fnv1aHash(normalizedQueryForEmbed);
     const queryVec = semanticRerankEnabled ? queryEmbeddingCache.get(queryEmbedKey) : undefined;
     const subwordFallbackEnabled =
-      !semanticRerankEnabled && opts.settings?.mlKitGenAi?.enableSemanticRagRerank !== false;
-    const subwordQuerySource = cleanQuery || recentSlice.slice(-2).join('\n');
+      opts.settings?.mlKitGenAi?.enableSemanticRagRerank !== false || semanticRerankEnabled;
+    const subwordQuerySource = (cleanQuery || recentSlice.slice(-2).join('\n')).normalize('NFC');
     const subwordQueryTok = subwordFallbackEnabled ? tokenizeUnified(subwordQuerySource) : null;
 
+    let cachedChunkVecCount = 0;
     if (semanticRerankEnabled) {
       if (queryVec) {
         for (const chunk of scopedChunks) {
+          if (
+            opts.excludeSelfProfileCharId &&
+            chunk.sourceType === 'char_profile' &&
+            chunk.characterId === opts.excludeSelfProfileCharId
+          ) {
+            continue;
+          }
           if (chunkEmbeddingCache.has(chunk.contentHash)) {
             candidateIds.add(chunk.id);
+            cachedChunkVecCount += 1;
           }
         }
       }
       if (!opts.silentPreview) {
-        scheduleUnifiedRagEmbeddingWarm(cleanQuery || scanCorpus, scopedChunks, opts.settings);
+        scheduleUnifiedRagEmbeddingWarm(normalizedQueryForEmbed, scopedChunks, opts.settings);
       }
     } else if (subwordFallbackEnabled && scopedChunks.length <= 300) {
       for (const chunk of scopedChunks) {
@@ -1715,7 +2027,19 @@ export class UnifiedRagIndex {
 
     const k1 = 1.5;
     const b = 0.75;
+    const MIN_DENSE_COSINE = 0.25;
+    const useHybridRrf = Boolean(semanticRerankEnabled && queryVec && cachedChunkVecCount > 0);
     const tier2Scored: UnifiedRagHit[] = [];
+
+    interface CandidateEval {
+      chunk: UnifiedRagChunk;
+      lexScore: number;
+      keyPrimaryScore: number;
+      ltmAndOntoBonus: number;
+      denseCos: number;
+      matched: string[];
+    }
+    const evaluated: CandidateEval[] = [];
 
     for (const cid of candidateIds) {
       if (selectedIds.has(cid)) continue;
@@ -1729,13 +2053,13 @@ export class UnifiedRagIndex {
         continue;
       }
 
-      let score = 0;
+      let lexScore = 0;
       const matched: string[] = [];
 
       // 1. Exact keyword & alias match
       const keyHit = this.checkLoreKeyMatch(chunk, scanCorpus, scanCorpusLower, fullWordMatching);
       if (keyHit.primaryScore > 0) {
-        score += keyHit.primaryScore;
+        lexScore += keyHit.primaryScore;
         matched.push(...keyHit.matched);
       }
 
@@ -1743,13 +2067,13 @@ export class UnifiedRagIndex {
       const titleLower = chunk.title.toLowerCase();
       for (const wt of qTok.wordTokens) {
         if (wt.length >= 2 && titleLower.includes(wt)) {
-          score += 22;
+          lexScore += 22;
           matched.push(wt);
           break;
         }
       }
 
-      // 3. BM25 similarity (word tokens weight 1.0, 2-grams weight 0.35)
+      // 3. BM25 similarity (word tokens weight 1.0, 2-gram/3-gram weight 0.35)
       let bm25 = 0;
       for (const wt of qTok.wordTokens) {
         const tf = chunk.termFreqs.get(wt) || 0;
@@ -1766,51 +2090,110 @@ export class UnifiedRagIndex {
         const idf = Math.log(1 + (totalN - df + 0.5) / (df + 0.5));
         bm25 += 0.35 * ((idf * (tf * (k1 + 1))) / (tf + k1 * (1 - b + b * (chunk.docLength / avgDl))));
       }
-      score += Math.round(bm25 * 14);
+      lexScore += Math.round(bm25 * 14);
 
-      // 4. Hybrid ML Kit Embedding cosine similarity rerank boost (when enabled & cached)
-      //    or lightweight lexical subword similarity fallback when auxiliary model is OFF
-      if (queryVec) {
-        const chunkVec = chunkEmbeddingCache.get(chunk.contentHash);
-        if (chunkVec && chunkVec.length === queryVec.length) {
-          const cos = cosineSimilarity(queryVec, chunkVec);
-          if (cos > 0.25) {
-            score += Math.round((cos - 0.25) * 48);
-            matched.push('시맨틱');
-          }
-        }
-      } else if (subwordFallbackEnabled && subwordQueryTok && subwordQueryTok.termFreqs.size > 0) {
+      // 4. Lightweight Korean subword/stem cosine boost
+      if (subwordFallbackEnabled && subwordQueryTok && subwordQueryTok.termFreqs.size > 0) {
         const subwordCos = computeLexicalSubwordSimilarity(subwordQueryTok.termFreqs, chunk.termFreqs);
         if (subwordCos >= 0.18) {
-          score += Math.min(26, Math.round((subwordCos - 0.14) * 52));
+          lexScore += Math.min(26, Math.round((subwordCos - 0.14) * 52));
           matched.push('유사어근');
         }
       }
 
-      // 5. LTM importance, session affinity, seam bridging & Gold/Bronze ontology authority
+      // 5. Dense cosine similarity (when query & chunk vectors are cached)
+      let denseCos = -1;
+      if (queryVec) {
+        const chunkVec = chunkEmbeddingCache.get(chunk.contentHash);
+        if (chunkVec && chunkVec.length === queryVec.length && queryVec.length > 0) {
+          denseCos = cosineSimilarity(queryVec, chunkVec);
+        }
+      }
+
+      // 6. LTM importance, session affinity, seam bridging & Gold/Bronze ontology authority
+      let ltmAndOntoBonus = 0;
       if (chunk.sourceType === 'ltm') {
-        score += (chunk.ltmImportance ?? 3) * 6;
-        if (opts.sessionId && chunk.ltmSessionId === opts.sessionId) score += 18;
+        ltmAndOntoBonus += (chunk.ltmImportance ?? 3) * 6;
+        if (opts.sessionId && chunk.ltmSessionId === opts.sessionId) ltmAndOntoBonus += 18;
         if (chunk.ltmTurnRange) {
-          score += (chunk.ltmTurnRange[1] / Math.max(1, maxTurnEnd)) * 10;
+          ltmAndOntoBonus += (chunk.ltmTurnRange[1] / Math.max(1, maxTurnEnd)) * 10;
           if (droppedUpToTurn > 0 && opts.sessionId && chunk.ltmSessionId === opts.sessionId) {
-            if (chunk.ltmTurnRange[0] <= droppedUpToTurn) score += 12;
-            else score -= 16;
+            if (chunk.ltmTurnRange[0] <= droppedUpToTurn) ltmAndOntoBonus += 12;
+            else ltmAndOntoBonus -= 16;
           }
         }
       }
       if (chunk.tier || chunk.status) {
-        score += getOntologyAuthorityScore(chunk.tier, chunk.status).bonus;
+        ltmAndOntoBonus += getOntologyAuthorityScore(chunk.tier, chunk.status).bonus;
       }
 
-      const finalScore = Math.round(score * chunk.priorityWeight);
-      if (finalScore >= 14) {
-        tier2Scored.push({
-          chunk,
-          tier: 2,
-          score: finalScore,
-          matchedTerms: Array.from(new Set(matched)).slice(0, 6),
-        });
+      evaluated.push({
+        chunk,
+        lexScore,
+        keyPrimaryScore: keyHit.primaryScore,
+        ltmAndOntoBonus,
+        denseCos,
+        matched,
+      });
+    }
+
+    if (useHybridRrf) {
+      // Reciprocal Rank Fusion (RRF): score_rrf = 1 / (60 + rank_lexical) + 1.15 / (60 + rank_dense)
+      const lexRanked = evaluated
+        .filter((e) => e.lexScore >= 14 || e.keyPrimaryScore > 0)
+        .sort((a, b) => b.lexScore - a.lexScore);
+      const lexRankMap = new Map<string, number>();
+      lexRanked.forEach((e, idx) => lexRankMap.set(e.chunk.id, idx + 1));
+
+      const denseRanked = evaluated
+        .filter((e) => e.denseCos >= MIN_DENSE_COSINE)
+        .sort((a, b) => b.denseCos - a.denseCos);
+      const denseRankMap = new Map<string, number>();
+      denseRanked.forEach((e, idx) => denseRankMap.set(e.chunk.id, idx + 1));
+
+      for (const e of evaluated) {
+        const rankLex = lexRankMap.get(e.chunk.id);
+        const rankDense = denseRankMap.get(e.chunk.id);
+        if (rankLex === undefined && rankDense === undefined) continue;
+
+        const rrfScore =
+          (rankLex !== undefined ? 1 / (60 + rankLex) : 0) +
+          (rankDense !== undefined ? 1.15 / (60 + rankDense) : 0);
+
+        const matchedTerms = [...e.matched];
+        if (rankDense !== undefined) {
+          matchedTerms.push('시맨틱');
+        }
+
+        let combined = Math.round(rrfScore * 3200);
+        if (e.keyPrimaryScore > 0) {
+          combined += 22;
+        }
+        combined += Math.round(e.ltmAndOntoBonus * 0.6);
+        const finalScore = Math.round(combined * e.chunk.priorityWeight);
+        if (finalScore >= 14) {
+          tier2Scored.push({
+            chunk: e.chunk,
+            tier: 2,
+            score: finalScore,
+            matchedTerms: Array.from(new Set(matchedTerms)).slice(0, 6),
+            rrfScore,
+            ...(e.denseCos >= 0 ? { denseScore: e.denseCos } : {}),
+          });
+        }
+      }
+    } else {
+      for (const e of evaluated) {
+        const score = e.lexScore + e.ltmAndOntoBonus;
+        const finalScore = Math.round(score * e.chunk.priorityWeight);
+        if (finalScore >= 14) {
+          tier2Scored.push({
+            chunk: e.chunk,
+            tier: 2,
+            score: finalScore,
+            matchedTerms: Array.from(new Set(e.matched)).slice(0, 6),
+          });
+        }
       }
     }
 
@@ -1942,6 +2325,7 @@ export class UnifiedRagIndex {
 
     const loreHits = hits.filter((h) => h.chunk.sourceType !== 'ltm');
     const ltmHits = hits.filter((h) => h.chunk.sourceType === 'ltm');
+    const knowledgeDocHits = hits.filter((h) => h.chunk.sourceType === 'knowledge_doc');
 
     const tierCounts = {
       tier1: hits.filter((h) => h.tier === 1).length,
@@ -1972,9 +2356,11 @@ export class UnifiedRagIndex {
 
     const totalIndexedCount = this.chunksById.size;
     const scopedCandidateCount = eligibleScopedCount;
-    const retrievalMode: UnifiedRagRetrievalMode = semanticRerankEnabled
-      ? 'hybrid_embedding'
-      : 'subword_lexical';
+    const retrievalMode: UnifiedRagRetrievalMode = useHybridRrf
+      ? 'hybrid_rrf'
+      : semanticRerankEnabled
+        ? 'hybrid_embedding'
+        : 'subword_lexical';
     const emptyReason: UnifiedRagEmptyReason | undefined =
       hits.length > 0
         ? undefined
@@ -2010,6 +2396,7 @@ export class UnifiedRagIndex {
       hits,
       loreHits,
       ltmHits,
+      knowledgeDocHits,
       tierCounts,
       totalTokensUsed: usedTokens,
       tokenBudget,
@@ -2041,6 +2428,8 @@ export class UnifiedRagIndex {
 
 const singletonUnifiedRagEngine = new UnifiedRagIndex();
 
+export { UnifiedRagIndex as UnifiedRagEngine };
+
 export function getUnifiedRagEngine(): UnifiedRagIndex {
   return singletonUnifiedRagEngine;
 }
@@ -2052,6 +2441,55 @@ export function syncUnifiedRagIndex(
   options?: UnifiedRagSyncOptions
 ): boolean {
   return singletonUnifiedRagEngine.sync(characters, worldviews, ltmMemories, options);
+}
+
+export function upsertKnowledgeDocuments(docs: KnowledgeDocumentInput[]): boolean {
+  return singletonUnifiedRagEngine.upsertKnowledgeDocuments(docs);
+}
+
+export function removeKnowledgeDocument(docId: string): boolean {
+  return singletonUnifiedRagEngine.removeKnowledgeDocument(docId);
+}
+
+export function clearKnowledgeDocuments(): void {
+  singletonUnifiedRagEngine.clearKnowledgeDocuments();
+}
+
+export interface SearchKnowledgeDocsToolOptions {
+  caller?: string;
+  mode?: UnifiedRagMode;
+  activeCharacterId?: string;
+  participantCharacterIds?: string[];
+  linkedCharacterIds?: string[];
+  worldviewId?: string;
+  settings?: EngineSettings;
+  tokenBudgetOverride?: number;
+  silentPreview?: boolean;
+  signal?: AbortSignal;
+}
+
+export async function searchKnowledgeDocsForTool(
+  query: string,
+  scopeOpts: SearchKnowledgeDocsToolOptions = {}
+): Promise<UnifiedRagResult> {
+  return singletonUnifiedRagEngine.searchAsync({
+    caller: scopeOpts.caller || 'autonomous-knowledge-docs',
+    mode: scopeOpts.mode || 'solo',
+    query,
+    activeCharacterId: scopeOpts.activeCharacterId,
+    participantCharacterIds: scopeOpts.participantCharacterIds,
+    linkedCharacterIds: scopeOpts.linkedCharacterIds,
+    worldviewId: scopeOpts.worldviewId,
+    includeLore: false,
+    includeLtm: false,
+    ltmEnabled: false,
+    includeKnowledgeDocs: true,
+    onlyKnowledgeDocs: true,
+    settings: scopeOpts.settings,
+    tokenBudgetOverride: scopeOpts.tokenBudgetOverride,
+    silentPreview: scopeOpts.silentPreview,
+    signal: scopeOpts.signal,
+  });
 }
 
 export function mergeAutonomousToolRagResults(
@@ -2087,6 +2525,7 @@ export function mergeAutonomousToolRagResults(
 
   const loreHits = mergedHits.filter((h) => h.chunk.sourceType !== 'ltm');
   const ltmHits = mergedHits.filter((h) => h.chunk.sourceType === 'ltm');
+  const knowledgeDocHits = mergedHits.filter((h) => h.chunk.sourceType === 'knowledge_doc');
   const tierCounts = {
     tier1: mergedHits.filter((h) => h.tier === 1).length,
     tier2: mergedHits.filter((h) => h.tier === 2).length,
@@ -2130,6 +2569,7 @@ export function mergeAutonomousToolRagResults(
     hits: mergedHits,
     loreHits,
     ltmHits,
+    knowledgeDocHits,
     tierCounts,
     totalTokensUsed,
     tokenBudget: anchor.tokenBudget,

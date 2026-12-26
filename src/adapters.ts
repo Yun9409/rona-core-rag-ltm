@@ -7,6 +7,11 @@ export interface RagLtmAdapters {
     isMlKitFeatureUsable: (...a: any[]) => boolean;
     embedWithMlKit: (...a: any[]) => Promise<{ vector: number[]; [k: string]: any }>;
     cosineSimilarity?: (a: number[], b: number[]) => number;
+    isSemanticEmbeddingUsable?: (settings?: any) => boolean;
+    embedTexts?: (
+      texts: string[],
+      opts?: { role?: 'query' | 'document'; settings?: any; signal?: AbortSignal }
+    ) => Promise<{ vectors: number[][]; provider?: string }>;
   };
   llm: {
     sendLocalLlmChat: (...a: any[]) => Promise<any>;
