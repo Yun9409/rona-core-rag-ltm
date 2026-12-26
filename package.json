@@ -1,6 +1,6 @@
 {
   "name": "@rona/core-rag-ltm",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Unified RAG, Long-Term Memory (LTM), and Workshop Copilot retrieval engine for RONA-AI",
   "type": "module",
   "main": "./dist/index.js",

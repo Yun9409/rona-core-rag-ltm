@@ -111,6 +111,17 @@ export interface UnifiedRagTraceEntry {
   warnings?: string[];
 }
 
+export type UnifiedRagEmptyReason =
+  | 'disabled'
+  | 'no_indexed_data'
+  | 'no_scoped_data'
+  | 'no_query_match';
+
+export type UnifiedRagRetrievalMode =
+  | 'hybrid_embedding'
+  | 'subword_lexical'
+  | 'autonomous_tool';
+
 export interface UnifiedRagResult {
   hits: UnifiedRagHit[];
   loreHits: UnifiedRagHit[];
@@ -124,6 +135,10 @@ export interface UnifiedRagResult {
   omittedAlwaysOnTitles: string[];
   warnings: string[];
   trace: UnifiedRagTraceEntry;
+  totalIndexedCount?: number;
+  scopedCandidateCount?: number;
+  emptyReason?: UnifiedRagEmptyReason;
+  retrievalMode?: UnifiedRagRetrievalMode;
 }
 
 export interface UnifiedRagSyncOptions {
@@ -189,6 +204,9 @@ const STOPWORDS = new Set([
 
 const KO_PARTICLE_RE =
   /([\uAC00-\uD7A3]{2,})(?:으로|에서|까지|부터|처럼|보다|에게|한테|은|는|이|가|을|를|의|에|로|와|과|도|만)$/;
+
+const KO_ENDING_RE =
+  /(했잖아|했어|했어요|했던|하는|하고|해서|할까|인가|인지|였어|이었어|이라서|이랑|하고는|에서는|으로부터|에게서|한테서)$/u;
 
 const HAN_OR_HANGUL_RE = /[\uAC00-\uD7A3\u4E00-\u9FFF]/;
 
@@ -317,11 +335,33 @@ export function tokenizeUnified(text: string): {
 
     let stem = token;
     if (token.length >= 3) {
-      const m = KO_PARTICLE_RE.exec(token);
+      const endingStripped = token.replace(KO_ENDING_RE, '');
+      if (
+        endingStripped !== token &&
+        endingStripped.length >= 2 &&
+        !STOPWORDS.has(endingStripped)
+      ) {
+        stem = endingStripped;
+        wordTokens.push(endingStripped);
+        bump(endingStripped);
+      }
+
+      const m = KO_PARTICLE_RE.exec(stem);
       if (m?.[1] && m[1].length >= 2 && !STOPWORDS.has(m[1])) {
         stem = m[1];
         wordTokens.push(stem);
         bump(stem);
+      } else if (stem !== token) {
+        const mOrig = KO_PARTICLE_RE.exec(token);
+        if (
+          mOrig?.[1] &&
+          mOrig[1].length >= 2 &&
+          mOrig[1] !== stem &&
+          !STOPWORDS.has(mOrig[1])
+        ) {
+          wordTokens.push(mOrig[1]);
+          bump(mOrig[1]);
+        }
       }
     }
 
@@ -332,6 +372,14 @@ export function tokenizeUnified(text: string): {
         bigramTokens.push(bg);
         bump(bg);
       }
+      if (stem.length >= 3) {
+        const maxTriEnd = Math.min(stem.length - 2, 14);
+        for (let i = 0; i < maxTriEnd; i++) {
+          const tg = `3g:${stem.slice(i, i + 3)}`;
+          bigramTokens.push(tg);
+          bump(tg);
+        }
+      }
     }
   }
 
@@ -341,6 +389,52 @@ export function tokenizeUnified(text: string): {
     allTokens: Array.from(termFreqs.keys()),
     termFreqs,
   };
+}
+
+export function computeLexicalSubwordSimilarity(
+  queryTermFreqs: Map<string, number>,
+  chunkTermFreqs: Map<string, number>
+): number {
+  if (queryTermFreqs.size === 0 || chunkTermFreqs.size === 0) return 0;
+  let dot = 0;
+  let normQ = 0;
+  let normC = 0;
+  for (const [term, qv] of queryTermFreqs.entries()) {
+    if (qv <= 0) continue;
+    normQ += qv * qv;
+    const cv = chunkTermFreqs.get(term);
+    if (cv && cv > 0) {
+      dot += qv * cv;
+    }
+  }
+  if (dot <= 0 || normQ <= 0) return 0;
+  for (const cv of chunkTermFreqs.values()) {
+    if (cv > 0) normC += cv * cv;
+  }
+  if (normC <= 0) return 0;
+  return dot / (Math.sqrt(normQ) * Math.sqrt(normC));
+}
+
+function formatUnifiedRagPromptBlock(hits: UnifiedRagHit[]): string {
+  return hits
+    .map((h) => {
+      const tierLabel =
+        h.tier === 1
+          ? '핵심'
+          : h.tier === 3
+            ? `연관:${h.hopFromTitle || '1-hop'}`
+            : '검색';
+      const srcLabel =
+        h.chunk.sourceType === 'world_overview' || h.chunk.sourceType === 'world_lore'
+          ? `세계관:${h.chunk.worldviewName || '공유'}`
+          : h.chunk.sourceType === 'char_lore'
+            ? `로어:${h.chunk.characterName || '캐릭터'}`
+            : h.chunk.sourceType === 'ltm'
+              ? '장기기억'
+              : `인물:${h.chunk.characterName || '캐릭터'}`;
+      return `- [${tierLabel} | ${srcLabel} | ${h.chunk.title}] ${h.chunk.content}`;
+    })
+    .join('\n');
 }
 
 function chunkText(text: string, maxChars = 320): string[] {
@@ -1381,6 +1475,10 @@ export class UnifiedRagIndex {
         omittedAlwaysOnTitles: [],
         warnings: [],
         trace,
+        totalIndexedCount: this.chunksById.size,
+        scopedCandidateCount: 0,
+        emptyReason: 'disabled',
+        retrievalMode: 'subword_lexical',
       };
     }
 
@@ -1425,9 +1523,18 @@ export class UnifiedRagIndex {
     }
 
     const scopedChunks: UnifiedRagChunk[] = [];
+    let eligibleScopedCount = 0;
     for (const chunk of this.chunksById.values()) {
       if (this.isChunkInScope(chunk, opts)) {
         scopedChunks.push(chunk);
+        const isExcludedSelfProfile = Boolean(
+          opts.excludeSelfProfileCharId &&
+            chunk.sourceType === 'char_profile' &&
+            chunk.characterId === opts.excludeSelfProfileCharId
+        );
+        if (!isExcludedSelfProfile) {
+          eligibleScopedCount += 1;
+        }
       }
     }
 
@@ -1566,6 +1673,11 @@ export class UnifiedRagIndex {
 
     const queryEmbedKey = fnv1aHash((cleanQuery || scanCorpus).trim().slice(0, 500));
     const queryVec = semanticRerankEnabled ? queryEmbeddingCache.get(queryEmbedKey) : undefined;
+    const subwordFallbackEnabled =
+      !semanticRerankEnabled && opts.settings?.mlKitGenAi?.enableSemanticRagRerank !== false;
+    const subwordQuerySource = cleanQuery || recentSlice.slice(-2).join('\n');
+    const subwordQueryTok = subwordFallbackEnabled ? tokenizeUnified(subwordQuerySource) : null;
+
     if (semanticRerankEnabled) {
       if (queryVec) {
         for (const chunk of scopedChunks) {
@@ -1576,6 +1688,17 @@ export class UnifiedRagIndex {
       }
       if (!opts.silentPreview) {
         scheduleUnifiedRagEmbeddingWarm(cleanQuery || scanCorpus, scopedChunks, opts.settings);
+      }
+    } else if (subwordFallbackEnabled && scopedChunks.length <= 300) {
+      for (const chunk of scopedChunks) {
+        if (
+          opts.excludeSelfProfileCharId &&
+          chunk.sourceType === 'char_profile' &&
+          chunk.characterId === opts.excludeSelfProfileCharId
+        ) {
+          continue;
+        }
+        candidateIds.add(chunk.id);
       }
     }
 
@@ -1646,6 +1769,7 @@ export class UnifiedRagIndex {
       score += Math.round(bm25 * 14);
 
       // 4. Hybrid ML Kit Embedding cosine similarity rerank boost (when enabled & cached)
+      //    or lightweight lexical subword similarity fallback when auxiliary model is OFF
       if (queryVec) {
         const chunkVec = chunkEmbeddingCache.get(chunk.contentHash);
         if (chunkVec && chunkVec.length === queryVec.length) {
@@ -1654,6 +1778,12 @@ export class UnifiedRagIndex {
             score += Math.round((cos - 0.25) * 48);
             matched.push('시맨틱');
           }
+        }
+      } else if (subwordFallbackEnabled && subwordQueryTok && subwordQueryTok.termFreqs.size > 0) {
+        const subwordCos = computeLexicalSubwordSimilarity(subwordQueryTok.termFreqs, chunk.termFreqs);
+        if (subwordCos >= 0.18) {
+          score += Math.min(26, Math.round((subwordCos - 0.14) * 52));
+          matched.push('유사어근');
         }
       }
 
@@ -1680,6 +1810,40 @@ export class UnifiedRagIndex {
           tier: 2,
           score: finalScore,
           matchedTerms: Array.from(new Set(matched)).slice(0, 6),
+        });
+      }
+    }
+
+    // Ensure at least one recent same-session LTM node retains candidate score when session LTM exists
+    if (
+      opts.sessionId &&
+      opts.ltmEnabled !== false &&
+      opts.includeLtm !== false &&
+      ltmCount === 0 &&
+      maxLtmHits > 0 &&
+      !tier2Scored.some((h) => h.chunk.sourceType === 'ltm')
+    ) {
+      const sessionLtmCandidates = scopedChunks
+        .filter(
+          (chunk) =>
+            chunk.sourceType === 'ltm' &&
+            chunk.ltmSessionId === opts.sessionId &&
+            !selectedIds.has(chunk.id) &&
+            this.passesActivationGate(chunk, activeTurnCount)
+        )
+        .sort((a, b) => {
+          const aTurn = a.ltmTurnRange?.[1] ?? 0;
+          const bTurn = b.ltmTurnRange?.[1] ?? 0;
+          if (bTurn !== aTurn) return bTurn - aTurn;
+          return (b.ltmImportance ?? 3) - (a.ltmImportance ?? 3);
+        });
+      const fallbackLtm = sessionLtmCandidates[0];
+      if (fallbackLtm) {
+        tier2Scored.push({
+          chunk: fallbackLtm,
+          tier: 2,
+          score: 16,
+          matchedTerms: ['세션기억'],
         });
       }
     }
@@ -1785,25 +1949,7 @@ export class UnifiedRagIndex {
       tier3: hits.filter((h) => h.tier === 3).length,
     };
 
-    const promptBlock = hits
-      .map((h) => {
-        const tierLabel =
-          h.tier === 1
-            ? '핵심'
-            : h.tier === 3
-              ? `연관:${h.hopFromTitle || '1-hop'}`
-              : '검색';
-        const srcLabel =
-          h.chunk.sourceType === 'world_overview' || h.chunk.sourceType === 'world_lore'
-            ? `세계관:${h.chunk.worldviewName || '공유'}`
-            : h.chunk.sourceType === 'char_lore'
-              ? `로어:${h.chunk.characterName || '캐릭터'}`
-              : h.chunk.sourceType === 'ltm'
-                ? '장기기억'
-                : `인물:${h.chunk.characterName || '캐릭터'}`;
-        return `- [${tierLabel} | ${srcLabel} | ${h.chunk.title}] ${h.chunk.content}`;
-      })
-      .join('\n');
+    const promptBlock = formatUnifiedRagPromptBlock(hits);
 
     const durationMs = Math.max(
       0,
@@ -1824,6 +1970,20 @@ export class UnifiedRagIndex {
       }
     }
 
+    const totalIndexedCount = this.chunksById.size;
+    const scopedCandidateCount = eligibleScopedCount;
+    const retrievalMode: UnifiedRagRetrievalMode = semanticRerankEnabled
+      ? 'hybrid_embedding'
+      : 'subword_lexical';
+    const emptyReason: UnifiedRagEmptyReason | undefined =
+      hits.length > 0
+        ? undefined
+        : totalIndexedCount === 0
+          ? 'no_indexed_data'
+          : scopedCandidateCount === 0
+            ? 'no_scoped_data'
+            : 'no_query_match';
+
     const trace: UnifiedRagTraceEntry = {
       id: `ur-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: new Date().toLocaleTimeString(),
@@ -1833,8 +1993,8 @@ export class UnifiedRagIndex {
       querySummary,
       hitCount: hits.length,
       tierCounts,
-      totalIndexed: this.chunksById.size,
-      scopedCandidates: scopedChunks.length,
+      totalIndexed: totalIndexedCount,
+      scopedCandidates: scopedCandidateCount,
       totalTokensUsed: usedTokens,
       tokenBudget,
       runtimeProfile,
@@ -1859,6 +2019,10 @@ export class UnifiedRagIndex {
       omittedAlwaysOnTitles,
       warnings,
       trace,
+      totalIndexedCount,
+      scopedCandidateCount,
+      emptyReason,
+      retrievalMode,
     };
 
     if (this.queryMemo.size >= 24) {
@@ -1888,4 +2052,96 @@ export function syncUnifiedRagIndex(
   options?: UnifiedRagSyncOptions
 ): boolean {
   return singletonUnifiedRagEngine.sync(characters, worldviews, ltmMemories, options);
+}
+
+export function mergeAutonomousToolRagResults(
+  base: UnifiedRagResult | null | undefined,
+  extraResults: UnifiedRagResult[]
+): UnifiedRagResult | null {
+  const validExtras = (extraResults || []).filter((r): r is UnifiedRagResult => Boolean(r));
+  if (!base && validExtras.length === 0) return null;
+  if (validExtras.length === 0) return base ?? null;
+
+  const anchor = base ?? validExtras[0];
+  const mergedHits: UnifiedRagHit[] = [];
+  const seenChunkIds = new Set<string>();
+
+  const pushHit = (hit: UnifiedRagHit) => {
+    const cid = hit?.chunk?.id;
+    if (!cid || seenChunkIds.has(cid)) return;
+    seenChunkIds.add(cid);
+    mergedHits.push(hit);
+  };
+
+  if (base) {
+    for (const h of base.hits) pushHit(h);
+  }
+  let addedFromExtras = 0;
+  for (const extra of validExtras) {
+    for (const h of extra.hits) {
+      const before = mergedHits.length;
+      pushHit(h);
+      if (mergedHits.length > before) addedFromExtras += 1;
+    }
+  }
+
+  const loreHits = mergedHits.filter((h) => h.chunk.sourceType !== 'ltm');
+  const ltmHits = mergedHits.filter((h) => h.chunk.sourceType === 'ltm');
+  const tierCounts = {
+    tier1: mergedHits.filter((h) => h.tier === 1).length,
+    tier2: mergedHits.filter((h) => h.tier === 2).length,
+    tier3: mergedHits.filter((h) => h.tier === 3).length,
+  };
+  const totalTokensUsed = mergedHits.reduce((sum, h) => sum + (h.chunk.tokenCost || 0), 0);
+  const totalIndexedCount = Math.max(
+    base?.totalIndexedCount ?? base?.trace?.totalIndexed ?? 0,
+    ...validExtras.map((r) => r.totalIndexedCount ?? r.trace?.totalIndexed ?? 0)
+  );
+  const scopedCandidateCount = Math.max(
+    base?.scopedCandidateCount ?? base?.trace?.scopedCandidates ?? 0,
+    ...validExtras.map((r) => r.scopedCandidateCount ?? r.trace?.scopedCandidates ?? 0)
+  );
+  const emptyReason: UnifiedRagEmptyReason | undefined =
+    mergedHits.length > 0
+      ? undefined
+      : base?.emptyReason ?? validExtras[validExtras.length - 1]?.emptyReason;
+
+  const retrievalMode: UnifiedRagRetrievalMode =
+    addedFromExtras > 0 || validExtras.some((r) => r.hits.length > 0)
+      ? 'autonomous_tool'
+      : base?.retrievalMode ?? validExtras[0]?.retrievalMode ?? 'autonomous_tool';
+
+  const mergedWarnings = Array.from(
+    new Set([...(base?.warnings || []), ...validExtras.flatMap((r) => r.warnings || [])])
+  );
+
+  const mergedTrace: UnifiedRagTraceEntry = {
+    ...anchor.trace,
+    hitCount: mergedHits.length,
+    tierCounts,
+    totalIndexed: totalIndexedCount,
+    scopedCandidates: scopedCandidateCount,
+    totalTokensUsed,
+    hitTitles: mergedHits.map((h) => h.chunk.title),
+    warnings: mergedWarnings,
+  };
+
+  return {
+    hits: mergedHits,
+    loreHits,
+    ltmHits,
+    tierCounts,
+    totalTokensUsed,
+    tokenBudget: anchor.tokenBudget,
+    runtimeProfile: anchor.runtimeProfile,
+    promptBlock: formatUnifiedRagPromptBlock(mergedHits),
+    omittedAlwaysOnCount: anchor.omittedAlwaysOnCount,
+    omittedAlwaysOnTitles: anchor.omittedAlwaysOnTitles,
+    warnings: mergedWarnings,
+    trace: mergedTrace,
+    totalIndexedCount,
+    scopedCandidateCount,
+    emptyReason,
+    retrievalMode,
+  };
 }
